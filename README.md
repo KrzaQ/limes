@@ -58,6 +58,12 @@ If you need to contain a hostile process, use a VM, not this.
 - **Forwards credentials, never keys**: the SSH agent socket, the GPG *extra* (restricted)
   socket, and `~/.gitconfig` — the container can *use* your keys while the agent is
   unlocked but cannot read them out.
+- **…and ssh's public config with it**: `~/.ssh/config`, everything it `Include`s,
+  `known_hosts` and your `*.pub` files are mounted read-only, so `ssh <alias>` inside means
+  what it means outside. Private keys never come in — a file that opens
+  `-----BEGIN … PRIVATE KEY-----` is skipped whatever it is called, and `~/.ssh` itself is
+  never mounted as a directory. A symlinked config (a dotfiles repo) lands at its own path,
+  which is what makes this worth a built-in rather than a `[mounts]` entry you write.
 - **Brokers secrets through [sub rosa](https://github.com/KrzaQ/sub-rosa)**: if `rosa` is
   on your `PATH` and its agent is running, the socket and client are mounted in, so a
   sandboxed process can *request* a secret and you approve it on rosa's own tty — a channel

@@ -47,6 +47,12 @@ mod identity;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod forward;
 
+// The public half of ssh's configuration, which the forwarded agent is useless without.
+// macOS needs none of it — the host's own `~/.ssh` is simply still there — but the rule is
+// pure path work, so it stays compiled and tested everywhere like `forward` above.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod ssh;
+
 use std::path::PathBuf;
 
 use anyhow::Result;

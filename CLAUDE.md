@@ -76,8 +76,12 @@ These are load-bearing; breaking one silently defeats the tool.
   what guards it, and a Fail there means real root.
 - **Credentials are forwarded as oracles, never as key material**: the SSH agent socket, the
   GPG *extra* (restricted) socket, the rosa broker socket, `~/.gitconfig` ro. Don't mount
-  `~/.ssh` or `~/.gnupg` — the tmpfs `$HOME` is the only thing keeping them out, so any
-  mount that reaches into `$HOME` risks undoing it. Note `agents.rs` deliberately never
+  `~/.ssh` or `~/.gnupg` **as directories** — the tmpfs `$HOME` is the only thing keeping
+  them out, so any mount that reaches into `$HOME` risks undoing it. Individual *public*
+  files out of either are the exception and the rule is the same one in both: `forward`'s
+  `gnupg_binds` takes `pubring.kbx`/`trustdb.gpg`, `ssh.rs` takes the config, its includes
+  and the `*.pub` halves — never a directory, and never a file that opens
+  `-----BEGIN … PRIVATE KEY-----`. Note `agents.rs` deliberately never
   mounts `~/.local` wholesale for the same reason. rosa's encrypted store
   (`~/.config/rosa/secrets.json.gpg`) is the exception that got a mechanism instead of a
   rule: since rosa put its socket beside the store, `forward::rosa_mounts` shadows
@@ -192,6 +196,21 @@ not a request to expose the secrets.
 copy of rosa's rule, and when rosa moved the socket out of `$XDG_RUNTIME_DIR` the copy went
 stale — a missing socket reads as "no agent running", so the forward silently disappeared
 rather than failing. Any other tool's path that tool can print is worth asking for.
+
+**`ssh.rs` is the other half of the ssh forward** — the agent signs, but a tmpfs `$HOME`
+with no `~/.ssh/config` cannot resolve a single host alias, so `ssh <alias>` inside failed
+as a DNS name. It rides `default_mounts`, not `Forwards`: `--no-ssh` withholds the *oracle*,
+and withholding the host list too would be the same category error as `--no-rosa` un-hiding
+the store. Three things it must keep doing. Its mounts are **not** canonicalized, which is
+what makes a symlinked config land at `~/.ssh/config` rather than at the dotfiles path
+(`docker inspect` reports the source verbatim, so `policy` is unaffected) — the same
+flattening `link = "parent"` exists for, solved for free by never resolving in the first
+place. It **follows `Include`**, and this is the one place limes deliberately owns a copy
+of another tool's rule, because unlike `rosa sock` or `gpgconf --list-dir` ssh cannot be
+asked what it would read. And following includes is only safe because of the floor: files
+only (a directory mount of `~/.ssh` carries every key in it) and never one that opens
+`-----BEGIN … PRIVATE KEY-----`, which is a statement about content — `IdentityFile` takes
+an arbitrary path, so no name pattern could stand in for it.
 
 **Nesting vs. collision** are different mechanisms: exact-path duplicates are resolved by
 `dedupe`; *nested* paths (`--ro ~/code --rw ~/code/project`) are two separate mounts that

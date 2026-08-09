@@ -35,6 +35,8 @@ use crate::docker;
 use crate::forward::{self, Forwards};
 #[cfg(target_os = "linux")]
 use crate::sandbox;
+#[cfg(target_os = "linux")]
+use crate::ssh;
 
 /// Assemble the mount table: the shared half of both backends.
 ///
@@ -844,10 +846,10 @@ fn default_mounts(ctx: &Context) -> Vec<Mount> {
     if gitconfig.exists() {
         m.push(Mount::ro(gitconfig));
     }
-    let known_hosts = ctx.home.join(".ssh/known_hosts");
-    if known_hosts.exists() {
-        m.push(Mount::ro(known_hosts));
-    }
+    // ssh's public configuration — the config, its includes, `known_hosts` and the public
+    // key halves. The agent socket alone leaves ssh unable to resolve a single host alias;
+    // see `ssh.rs` for why this cannot be a `[mounts]` entry the user writes themselves.
+    m.extend(ssh::mounts(&ctx.home));
 
     // Claude state/auth, read-write (shared with host; auto-mode via host settings).
     let claude = ctx.home.join(".claude");
