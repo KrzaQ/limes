@@ -253,7 +253,7 @@ mod tests {
         RunSpec {
             name: "limes-w".into(),
             hostname: hostname.into(),
-            workspace: PathBuf::from("/w"),
+            cwd: PathBuf::from("/w"),
             mounts,
             env: vec!["HOME=/home/u".into()],
             labels: vec![],
@@ -283,7 +283,7 @@ mod tests {
     #[test]
     fn cwd_is_exempt() {
         let mut s = spec(matching(), "krzaq");
-        s.workspace = PathBuf::from("/w/deep/subdir");
+        s.cwd = PathBuf::from("/w/deep/subdir");
         assert_eq!(diff(&s, &fixture()), vec![]);
     }
 

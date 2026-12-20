@@ -53,7 +53,10 @@ These are load-bearing; breaking one silently defeats the tool.
   `compile_commands.json`, ccache, and diagnostics must resolve identically inside and out.
   `Mount` in `mounts.rs` has no notion of a differing destination — the few things that do
   need a different destination (SSH/GPG sockets, the docker socket) build their `-v` args by
-  hand in `run.rs`.
+  hand in `run.rs`. The one user-facing exception is opt-in: `[remap]` (`remap.rs`) moves a
+  tree at **render time** through `Mount::flatten_at`, so precedence, `dedupe` and the
+  nesting sort still see host paths only. Keep it there — a remap applied earlier would
+  make two layers naming one host path look like different paths.
 - **The sandbox never invents a directory mode.** The tmpfs `$HOME` starts empty, so Docker
   fabricates the ancestor chain of every mount under it — at 0755, whatever the host has.
   That is why `~/.gnupg` used to arrive 0755 and gpg warned about unsafe permissions on every
@@ -243,9 +246,9 @@ the live case today, since `~/.config/opencode` sits inside the drop-in's `~/.co
 workspace up to (not including) `$HOME` collecting `.limes.local.toml`, applies them
 **shallowest-first** — so a file at `~/code/work` covers every repo beneath it and a
 per-repo file refines rather than replaces it — and slots the result between config and the
-CLI flags. Its schema is deliberately *smaller* than `Config`'s (`[mounts]`, `[toolchains]`
-and `[env]` only) but shares config's spec types through `config::resolve_specs`, so `hide`,
-`link = "parent"`, `optional` and the toolchain recipes cannot drift between the two; the
+CLI flags. Its schema is deliberately *smaller* than `Config`'s (`[mounts]`, `[toolchains]`,
+`[env]` and `[remap]` only) but shares config's spec types through `config::resolve_specs`,
+so `hide`, `link = "parent"`, `optional` and the toolchain recipes cannot drift between the two; the
 one difference is that a relative path resolves against **the file's own directory**, not
 the cwd, which varies with the subdirectory `lim` was run from. `[env]` has no spec type to
 share — it is plain key/value — so what must not drift is its *validation*, and that is why
@@ -261,6 +264,16 @@ the filename key is a hand-rolled FNV-1a and is explicitly **not** a security pr
 all of it rests on the byte comparison, with a `.path` sidecar to catch a collision and fail
 closed. Bare `lim trust` lists rather than approving: the command typed reflexively after a
 refusal must show, never grant.
+
+**`remap.rs`** shows one host tree at another path. At most one entry applies: the deepest
+host path containing the workspace, last-wins on a tie in layer order (config, then project
+files shallowest-first). Every mount at or below that path moves, not only the workspace —
+a nested `hide` left at the host path would no longer nest *and* would put the hidden path
+back. Mounts above it cannot move; `run::warn_remap_leaks` names them. `check_overlap`
+refuses a destination that covers another mount or lands in a bind, where Docker would make
+the mountpoint on the host. `RunSpec.cwd` is the translated workspace, and every `-w` uses
+it. It is cosmetic by design: `/proc/self/mountinfo` reports the bind source, and nothing
+here tries to hide that. macOS bails when a remap applies.
 
 **`bootstrap.rs`** writes the vendored `vendor/dockerd-rootless.sh` (from Moby, Apache-2.0,
 `include_str!`'d into the binary) to `~/.local/share/limes/bin`, renders a `limes-docker.service`

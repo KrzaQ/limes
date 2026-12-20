@@ -91,6 +91,17 @@
 # CARGO_TERM_COLOR = "always"
 # ARCESSE_URL      = "http://192.0.2.10/"
 
+# Host trees to show at a different path inside the sandbox, when the real path says more
+# than it should. `lim` in ~/code/client/proj/src lands in /work/src. Every mount inside the
+# tree moves with it; the deepest entry that contains the workspace wins.
+#
+# This breaks the same-path rule for that tree: absolute paths written inside name /work.
+# It is cosmetic, not a secret -- /proc/self/mountinfo still names the host path. A mount
+# above the tree (say ~/code = "ro") keeps showing the real path, and `lim` warns about it.
+# Linux only. A host path that does not exist is skipped.
+# [remap]
+# "~/code/client/proj" = "/work"
+
 # Host toolchains to mirror in. rbenv/rustup/uv keep their versions under $HOME, which the
 # sandbox shadows with a tmpfs -- so without this, `ruby` inside is the system copy (not your
 # rbenv-selected one) and `cargo`/`uv` are missing entirely. Nothing is mounted unless named

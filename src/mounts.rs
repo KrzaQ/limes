@@ -6,7 +6,8 @@
 //! why the field is `path` rather than `host`.
 //!
 //! Every mode still governs `/path` → `/path`. The same-path invariant is intact; `Hide`
-//! simply has no source to differ from.
+//! simply has no source to differ from. The one exception is opt-in and happens at render
+//! time: `flatten_at` puts a policy somewhere else for `[remap]` (see `remap.rs`).
 
 use std::path::{Component, Path, PathBuf};
 
@@ -57,16 +58,27 @@ impl Mount {
     /// artifacts (compile_commands.json, ccache, diagnostics) stay valid on both sides.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn flatten(&self) -> MountArg {
+        self.flatten_at(&self.path)
+    }
+
+    /// Lower this policy to a mount at `dest` instead of at its own path.
+    ///
+    /// Only `remap` asks for this. The policy stays keyed on the host path, so precedence,
+    /// `dedupe` and the nesting sort never see the move — it happens here, at the last step.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn flatten_at(&self, dest: &Path) -> MountArg {
+        let src = self.path.display().to_string();
+        let dst = dest.display().to_string();
         match self.kind {
-            Kind::Ro => MountArg::Bind(Bind::same_path(&self.path, true)),
-            Kind::Rw => MountArg::Bind(Bind::same_path(&self.path, false)),
+            Kind::Ro => MountArg::Bind(Bind::new(src, dst, true)),
+            Kind::Rw => MountArg::Bind(Bind::new(src, dst, false)),
             // An empty tmpfs shadows whatever the parent bind put there, and unlike binding
             // an empty directory it needs no host path to point at. Docker's --tmpfs
             // defaults (rw,noexec,nosuid,nodev) are what a hidden dir wants; `mode` is
             // pinned explicitly for the same reason `run`'s $HOME tmpfs pins it — so the
             // result never depends on which uid the container happens to run as — and it is
             // the *host's* mode, so hiding a directory never widens it.
-            Kind::Hide(mode) => MountArg::Tmpfs(Tmpfs::new(&self.path, &mode_opt(mode))),
+            Kind::Hide(mode) => MountArg::Tmpfs(Tmpfs::new(dest, &mode_opt(mode))),
         }
     }
 }
@@ -85,7 +97,8 @@ pub enum MountArg {
 ///
 /// Same-path is still the rule — `Mount` models it and everything user-facing goes through
 /// that. This exists for the short list that legitimately differs: the generated
-/// `/etc/passwd` and `/etc/group`, and the gpg and docker sockets.
+/// `/etc/passwd` and `/etc/group`, the gpg and docker sockets, and a tree the user asked to
+/// move with `[remap]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bind {
     pub src: String,

@@ -33,6 +33,7 @@ use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 
 use crate::config::{self, MountSpec, Resolved, ToolchainSpec};
+use crate::remap;
 use crate::trust::{self, Status};
 
 /// The filename limes looks for. See the module docs on why not `.limes.toml`.
@@ -64,6 +65,12 @@ pub struct Local {
     /// schema draws is not crossed: nothing here reads the host's own environment.
     #[serde(default)]
     env: BTreeMap<String, String>,
+    /// Trees to show at a different path inside the sandbox — see `remap.rs`. Accepted here
+    /// because which name a project goes by is the project's business, and because a remap
+    /// grants nothing: it moves a tree the sandbox already had, and only ever further from
+    /// the host path. `"." = "/work"` is the usual entry.
+    #[serde(default)]
+    remap: BTreeMap<String, String>,
 }
 
 impl Local {
@@ -72,7 +79,9 @@ impl Local {
     /// is an opaque string, never a path limes interprets.
     fn resolve(&self, dir: &Path) -> Result<Resolved> {
         let mut r = config::resolve_specs(&self.mounts, &self.toolchains, Some(dir))?;
-        r.env = config::env_pairs(&self.env, &dir.join(FILE_NAME).display().to_string());
+        let source = dir.join(FILE_NAME).display().to_string();
+        r.env = config::env_pairs(&self.env, &source);
+        r.remaps = remap::entries(&self.remap, Some(dir), &source)?;
         Ok(r)
     }
 
@@ -97,6 +106,11 @@ impl Local {
                     .map(|(n, s)| (format!("toolchain {n}"), s.mode().as_str().to_string())),
             )
             .chain(self.env.iter().map(|(n, v)| (format!("env {n}"), v.clone())))
+            .chain(
+                self.remap
+                    .iter()
+                    .map(|(raw, dest)| (format!("remap {}", display_path(raw, dir)), dest.clone())),
+            )
             .collect();
         out.sort();
         out
@@ -189,6 +203,8 @@ pub fn load(store: &Path, home: &Path, workspace: &Path) -> Result<Resolved> {
         // Shallowest-first, like the mounts beside them, so a per-repo file's `[env]` beats
         // the shared one above it once `run::dedupe_env` collapses the pair.
         out.env.extend(resolved.env);
+        // Shallowest-first too, which is the order `remap::select` breaks a tie on.
+        out.remaps.extend(resolved.remaps);
     }
     Ok(out)
 }
@@ -486,6 +502,37 @@ mod tests {
             .to_string();
         assert!(msg.contains("- env PATH  /usr/bin"), "the old value must show: {msg}");
         assert!(msg.contains("+ env PATH  /tmp/evil:/usr/bin"), "and the new one: {msg}");
+    }
+
+    /// A remap shows in the approval with its host path made absolute, so the reader sees
+    /// which tree moves, not a bare `.`.
+    #[test]
+    fn a_remap_shows_its_tree_and_destination() {
+        let local =
+            parse(b"[remap]\n\".\" = \"/work\"\n", Path::new("/p/q/.limes.local.toml")).unwrap();
+        assert_eq!(
+            local.entries(Path::new("/p/q")),
+            vec![("remap /p/q/.".to_string(), "/work".to_string())]
+        );
+    }
+
+    /// Both files' remaps reach the run, shallowest-first, for `remap::select` to choose from.
+    #[test]
+    fn remaps_layer_shallowest_first() {
+        let root = tree("remap-order");
+        let deep = root.join("proj");
+        write(&root, "[remap]\n\".\" = \"/outer\"\n");
+        write(&deep, "[remap]\n\".\" = \"/work\"\n");
+        let store = root.join("store");
+        for f in [root.join(FILE_NAME), deep.join(FILE_NAME)] {
+            trust::add(&store, &f, &std::fs::read(&f).unwrap()).unwrap();
+        }
+
+        let resolved = load(&store, &root.join("nonexistent-home"), &deep.join("src")).unwrap();
+        let dests: Vec<&Path> = resolved.remaps.iter().map(|e| e.dest.as_path()).collect();
+        assert_eq!(dests, vec![Path::new("/outer"), Path::new("/work")]);
+        let r = remap::select(&resolved.remaps, &deep.canonicalize().unwrap().join("src"));
+        assert_eq!(r.unwrap().dest, PathBuf::from("/work"), "the deeper tree wins");
     }
 
     /// Deeper file last means deeper file wins, once `run::dedupe` collapses the pair.

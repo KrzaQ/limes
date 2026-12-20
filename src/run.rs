@@ -26,6 +26,7 @@ use crate::local;
 use crate::mounts::{self, Mount};
 #[cfg(target_os = "linux")]
 use crate::mounts::{Bind, MountArg, Tmpfs};
+use crate::remap;
 
 #[cfg(target_os = "linux")]
 use crate::context::{IMAGE_TAG, LABEL};
@@ -61,11 +62,13 @@ fn assemble_mounts(
     // entries additionally produce symlinks to recreate inside the sandbox.
     let mut symlinks: Vec<config::SymlinkSpec> = Vec::new();
     let mut env: Vec<config::EnvEntry> = Vec::new();
+    let mut remaps: Vec<remap::Entry> = Vec::new();
     if let Some(cfg) = cfg {
         let resolved = cfg.resolve()?;
         mounts.extend(resolved.mounts);
         symlinks = resolved.symlinks;
         env = resolved.env;
+        remaps = resolved.remaps;
     }
     // Approved `.limes.local.toml` files, already ordered shallowest-first by `local::load`
     // so a per-repo file beats the shared one above it. More specific than the machine's
@@ -77,6 +80,9 @@ fn assemble_mounts(
     // leaves here as a plain list; `resolve_env` collapses it against the layers this
     // function never sees (the built-ins, the forwards, the CLI).
     env.extend(local.env);
+    // Config first, project files after, so `remap::select` breaks a tie toward the more
+    // specific layer — the same direction every other table here takes.
+    remaps.extend(local.remaps);
     // User-supplied holes (canonicalized; must exist on host). `--rw` after `--ro`
     // so a path given both ways ends up writable, and `--hide` after both: it is the
     // safety direction, so `--rw X --hide X` hides.
@@ -112,7 +118,7 @@ fn assemble_mounts(
              read-write default — pass `--rw {w}` to override for this run"
         );
     }
-    Ok(config::Resolved { mounts, symlinks, env })
+    Ok(config::Resolved { mounts, symlinks, env, remaps })
 }
 
 /// Whether the resolved table has taken the workspace away from the caller, and how.
@@ -146,6 +152,50 @@ fn workspace_downgrade(
         mounts::Kind::Ro => Some("read-only"),
         mounts::Kind::Hide(_) => Some("hidden"),
     }
+}
+
+/// Warn about each mount that still shows a remapped tree at its real path.
+///
+/// A mount *above* the remapped directory — `~/code = "ro"` over `~/code/client/proj` —
+/// cannot move with it, because it carries other trees too. So the tree is in the sandbox
+/// twice: at the destination, and at the host path under that mount, which is the path the
+/// remap was meant to keep out. Warn rather than refuse: the broad mount is a real thing to
+/// want, and `hide` on the tree's parent closes the hole for whoever minds.
+#[cfg(target_os = "linux")]
+fn warn_remap_leaks(table: &[Mount], r: &remap::Remap) {
+    for m in leaking_ancestors(table, r) {
+        eprintln!(
+            "limes: warning: {} is remapped to {}, but {} is also mounted at its real path, \
+             so the tree is visible there too",
+            r.host.display(),
+            r.dest.display(),
+            m.display()
+        );
+    }
+}
+
+/// The mounts `warn_remap_leaks` reports: binds strictly above the remapped host path.
+///
+/// A `hide` between the ancestor and the tree shadows the real path, so `~/code = "ro"`
+/// with `"~/code/client" = "hide"` leaks nothing. A `hide` of the remapped directory itself
+/// does not count: it moves with the tree, so it shadows the destination instead.
+#[cfg(target_os = "linux")]
+fn leaking_ancestors<'a>(table: &'a [Mount], r: &remap::Remap) -> Vec<&'a Path> {
+    let hidden = |m: &Mount| {
+        table.iter().any(|h| {
+            matches!(h.kind, mounts::Kind::Hide(_))
+                && h.path.starts_with(&m.path)
+                && r.host.starts_with(&h.path)
+                && h.path != r.host
+        })
+    };
+    table
+        .iter()
+        .filter(|m| !matches!(m.kind, mounts::Kind::Hide(_)))
+        .filter(|m| r.host.starts_with(&m.path) && m.path != r.host)
+        .filter(|m| !hidden(m))
+        .map(|m| m.path.as_path())
+        .collect()
 }
 
 /// The project files' contribution, or nothing when `--no-local` says so.
@@ -350,7 +400,9 @@ fn check_name(name: &str, source: &str) -> Result<()> {
 pub struct RunSpec {
     pub name: String,
     pub hostname: String,
-    pub workspace: PathBuf,
+    /// The workspace as the sandbox sees it: its host path, or where `[remap]` moved it.
+    /// Every `-w` uses this — under a remap the host path does not exist inside at all.
+    pub cwd: PathBuf,
     /// Every mount docker will make, in emission order: the identity binds, the scratch
     /// tmpfs, the forwarded sockets, then the deduped depth-sorted table. Relative order
     /// within this list is load-bearing — it is what layers a `hide` over its parent.
@@ -440,6 +492,18 @@ fn build_spec(ctx: &Context, args: &RunArgs) -> Result<(RunSpec, Vec<String>)> {
     // entries are — one prelude, one mechanism.
     symlinks.extend(detected.symlinks);
 
+    // At most one `[remap]` applies: the deepest one containing the workspace. Applied from
+    // here on, at render time, so everything above worked on host paths as it always has.
+    let remap = remap::select(&assembled.remaps, &workspace);
+    if let Some(r) = &remap {
+        warn_remap_leaks(&table, r);
+        // A symlink pointing into the moved tree has to point where the tree now is.
+        for sl in &mut symlinks {
+            sl.link = r.apply(&sl.link);
+            sl.target = r.apply(&sl.target);
+        }
+    }
+
     // uid 0 has to *look* like the human, or `whoami` says root and every mounted file
     // lists as root. These, with the gpg and docker sockets in `forward.rs`, are the only
     // mounts whose destination differs from their source.
@@ -493,7 +557,17 @@ fn build_spec(ctx: &Context, args: &RunArgs) -> Result<(RunSpec, Vec<String>)> {
     // the parent mount it punches a hole in.
     let pieces = forward::pieces(ctx, &forwards);
     mounts.extend(pieces.binds.into_iter().map(MountArg::Bind));
-    mounts.extend(table.iter().map(Mount::flatten));
+    let (moved, stayed): (Vec<&Mount>, Vec<&Mount>) = match &remap {
+        Some(r) => table.iter().partition(|m| r.translate(&m.path).is_some()),
+        None => (Vec::new(), table.iter().collect()),
+    };
+    mounts.extend(stayed.into_iter().map(Mount::flatten));
+    // Checked against everything that did *not* move, before the moved mounts join the
+    // list: a moved mount nested in the remapped tree is meant to sit under its destination.
+    if let Some(r) = &remap {
+        remap::check_overlap(r, &mounts)?;
+        mounts.extend(moved.into_iter().map(|m| m.flatten_at(&r.apply(&m.path))));
+    }
 
     // Give every directory Docker has to fabricate under the tmpfs $HOME the mode its host
     // counterpart has, instead of the 0755 Docker invents. See `mounts::invented_dirs` —
@@ -529,7 +603,7 @@ fn build_spec(ctx: &Context, args: &RunArgs) -> Result<(RunSpec, Vec<String>)> {
             format!("{LABEL}.workspace={}", workspace.display()),
             format!("{LABEL}.cmd={}", cmd_label(args)),
         ],
-        workspace,
+        cwd: remap.as_ref().map_or_else(|| workspace.clone(), |r| r.apply(&workspace)),
         mounts,
         env,
         symlinks,
@@ -561,7 +635,7 @@ impl RunSpec {
         // limes' own rootless daemon — against a rootful one this would be real root, which
         // is what `doctor`'s rootless check guards. The posture below still applies.
         push(&mut a, ["-u", "0:0"]);
-        push(&mut a, ["-w", &path_str(&self.workspace)]);
+        push(&mut a, ["-w", &path_str(&self.cwd)]);
         push(&mut a, ["--hostname", &self.hostname]);
         // Rootless `--network host` is rootlesskit's namespace, not the real host's, so it
         // does not expose the machine's own services -- but it is where published ports
@@ -708,7 +782,7 @@ pub fn run(ctx: &Context, args: &RunArgs) -> Result<()> {
             create.args(spec.to_run_args());
             println!("{}", render(&create));
         }
-        let join = sandbox::join_command(ctx, &spec.name, Some(&spec.workspace), &spec.cmd, &env);
+        let join = sandbox::join_command(ctx, &spec.name, Some(&spec.cwd), &spec.cmd, &env);
         println!("{}", render(&join));
         return Ok(());
     }
@@ -722,7 +796,7 @@ pub fn run(ctx: &Context, args: &RunArgs) -> Result<()> {
     if created && !agent_names.is_empty() {
         eprintln!("limes: agents available: {}", agent_names.join(", "));
     }
-    let code = sandbox::join(ctx, &spec.name, Some(&spec.workspace), &spec.cmd, &env)?;
+    let code = sandbox::join(ctx, &spec.name, Some(&spec.cwd), &spec.cmd, &env)?;
 
     drop(in_flight);
     sandbox::release(ctx, &spec.name)?;
@@ -751,6 +825,18 @@ pub fn run(ctx: &Context, args: &RunArgs) -> Result<()> {
     // the Linux meaning would mean filtering the inherited environment down to the declared
     // set — a real behaviour change for the experimental backend, not a wiring detail.
     let assembled = assemble_mounts(ctx, args, &cfg, local, &workspace, detected.mounts.clone())?;
+    if let Some(r) = remap::select(&assembled.remaps, &workspace) {
+        // Refused rather than ignored: a sandbox that quietly shows the path the user asked
+        // to hide is the outcome `[remap]` exists to prevent.
+        bail!(
+            "{}: remap `{}` = \"{}\" applies to this workspace, but the macOS backend \
+             cannot move a path — Seatbelt filters paths, it does not mount them.\n  \
+             Remove the entry, or run with `--no-local`/`--no-config` to skip it.",
+            r.source,
+            r.host.display(),
+            r.dest.display()
+        );
+    }
     let mounts = assembled.mounts;
 
     // Seatbelt matches resolved paths, so the temp dir must be canonical
@@ -1190,6 +1276,53 @@ mod tests {
         let ws = Path::new("/home/u/code/dotfiles");
         let m = vec![Mount::ro("/home/u/code".into()), Mount::rw(ws.into())];
         assert_eq!(workspace_downgrade(&m, ws, &[]), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn client_remap() -> remap::Remap {
+        remap::Remap {
+            host: "/home/u/code/client".into(),
+            dest: "/work".into(),
+            source: "f".into(),
+        }
+    }
+
+    /// A broad mount above a remapped tree cannot move with it, so it shows the real path.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mount_above_the_remapped_tree_is_reported() {
+        let m = vec![
+            Mount::ro("/home/u/code".into()),
+            Mount::rw("/home/u/code/client".into()),
+            Mount::ro("/home/u/code/client/vendor".into()),
+            Mount::ro("/usr".into()),
+        ];
+        assert_eq!(leaking_ancestors(&m, &client_remap()), vec![Path::new("/home/u/code")]);
+    }
+
+    /// A `hide` between the ancestor and the tree shadows the real path; nothing leaks.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_hide_above_the_remapped_tree_closes_the_leak() {
+        let m = vec![
+            Mount::ro("/home/u/code".into()),
+            Mount::hide("/home/u/code/client".into(), 0o755),
+            Mount::rw("/home/u/code/client/proj".into()),
+        ];
+        let r = remap::Remap { host: "/home/u/code/client/proj".into(), ..client_remap() };
+        assert_eq!(leaking_ancestors(&m, &r), Vec::<&Path>::new());
+    }
+
+    /// A `hide` of the remapped directory itself moves with it, so it hides nothing at the
+    /// real path.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_hide_of_the_remapped_directory_does_not_close_the_leak() {
+        let m = vec![
+            Mount::ro("/home/u/code".into()),
+            Mount::hide("/home/u/code/client".into(), 0o755),
+        ];
+        assert_eq!(leaking_ancestors(&m, &client_remap()), vec![Path::new("/home/u/code")]);
     }
 
     /// The assertion `local.rs`'s whole gate rests on. Nothing mounts `~/.local` wholesale

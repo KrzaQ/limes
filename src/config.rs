@@ -20,6 +20,9 @@
 //!
 //! [env]
 //! RUST_LOG = "debug"                                          # set inside the sandbox
+//!
+//! [remap]
+//! "~/code/client/proj" = "/work"                              # shown at /work inside
 //! ```
 //!
 //! `[forward]` carries standing on/off switches for the credential and socket forwards,
@@ -35,6 +38,7 @@ use serde::Deserialize;
 
 use crate::context::Context;
 use crate::mounts::{self, Mount};
+use crate::remap;
 
 /// `deny_unknown_fields` so a key in the wrong place is an error rather than a silence.
 /// Serde's default is to ignore what it doesn't recognise, which turns a mount written at
@@ -79,6 +83,11 @@ pub struct Config {
     /// is a plain `String` and why the map is ordered.
     #[serde(default)]
     env: BTreeMap<String, String>,
+    /// Host trees to show at a different path inside the sandbox, host path as key — see
+    /// `remap.rs`. A `BTreeMap` for the reason `env` is one: resolved order is part of the
+    /// tie-break, so it must not depend on TOML map ordering.
+    #[serde(default)]
+    remap: BTreeMap<String, String>,
 }
 
 /// One `[env]` entry, tagged with where it was written.
@@ -419,12 +428,15 @@ pub struct Resolved {
     /// so the global config and a project file contribute it through one path, in the one
     /// place that already encodes which of them wins.
     pub env: Vec<EnvEntry>,
+    /// `[remap]` entries, least-to-most specific layer — `remap::select` breaks a tie
+    /// last-wins on that order.
+    pub remaps: Vec<remap::Entry>,
 }
 
 impl Resolved {
     /// Nothing at all — the shape `--no-local` and an empty backend both need.
     pub fn empty() -> Self {
-        Resolved { mounts: Vec::new(), symlinks: Vec::new(), env: Vec::new() }
+        Resolved { mounts: Vec::new(), symlinks: Vec::new(), env: Vec::new(), remaps: Vec::new() }
     }
 }
 
@@ -441,6 +453,7 @@ pub fn load(ctx: &Context) -> Result<Option<Config>> {
     let mut gpu: Option<bool> = None;
     let mut toolchains: HashMap<String, ToolchainSpec> = HashMap::new();
     let mut env: BTreeMap<String, String> = BTreeMap::new();
+    let mut remap: BTreeMap<String, String> = BTreeMap::new();
     let mut found = false;
 
     if let Ok(entries) = std::fs::read_dir(ctx.config_d_dir()) {
@@ -460,6 +473,7 @@ pub fn load(ctx: &Context) -> Result<Option<Config>> {
             gpu = cfg.gpu.or(gpu);
             toolchains.extend(cfg.toolchains);
             env.extend(cfg.env);
+            remap.extend(cfg.remap);
             found = true;
         }
     }
@@ -473,6 +487,7 @@ pub fn load(ctx: &Context) -> Result<Option<Config>> {
         gpu = cfg.gpu.or(gpu);
         toolchains.extend(cfg.toolchains);
         env.extend(cfg.env);
+        remap.extend(cfg.remap);
         found = true;
     }
 
@@ -486,6 +501,7 @@ pub fn load(ctx: &Context) -> Result<Option<Config>> {
         gpu,
         toolchains,
         env,
+        remap,
     }))
 }
 
@@ -559,6 +575,7 @@ impl Config {
         // pass their own directory — see `resolve_specs`.
         let mut r = resolve_specs(&self.mounts, &self.toolchains, None)?;
         r.env = env_pairs(&self.env, "config");
+        r.remaps = remap::entries(&self.remap, None, "config")?;
         Ok(r)
     }
 }
@@ -568,7 +585,7 @@ impl Config {
 /// `base` is `Some` only for project files (`local.rs`), where `"../support/thing" = "rw"`
 /// is the natural thing to write and has to mean "next to *this file*" — not next to the
 /// cwd, which varies with whichever subdirectory `lim` happened to be run from.
-fn expand(raw: &str, base: Option<&Path>) -> Result<PathBuf> {
+pub(crate) fn expand(raw: &str, base: Option<&Path>) -> Result<PathBuf> {
     let expanded =
         shellexpand::full(raw).with_context(|| format!("expanding config mount path `{raw}`"))?;
     let path = PathBuf::from(expanded.as_ref());
@@ -650,7 +667,7 @@ pub(crate) fn resolve_specs(
     // `[env]` is not resolved here: it needs no filesystem and no `base`, so each caller
     // attaches its own rather than threading a third map through a function whose whole
     // subject is paths.
-    Ok(Resolved { mounts, symlinks, env: Vec::new() })
+    Ok(Resolved { mounts, symlinks, env: Vec::new(), remaps: Vec::new() })
 }
 
 /// Append the mounts for every enabled toolchain. Same tier as `[mounts]`, so it rides

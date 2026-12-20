@@ -53,6 +53,18 @@
 # HOME and LIMES_VERSION are refused: limes sets them and computes against them
 # elsewhere, so a different one is a broken sandbox rather than a configured one.
 
+# Show this project at a different path inside the sandbox, when the real one says more
+# than it should. "." is the directory this file sits in; `lim` run from its `src`
+# subdirectory lands in /work/src. Mounts and hides inside the tree move with it. A deeper
+# file's remap wins over this one.
+#
+# Cosmetic, not a secret: /proc/self/mountinfo inside still names the host path. Absolute
+# paths written inside (compile_commands.json, diagnostics) name /work and mean nothing on
+# the host. Linux only.
+#
+# [remap]
+# "." = "/work"
+
 # Not accepted here: [forward], data_root, host_network, gpu, hostname_suffix.
 # Those decide how this machine runs every sandbox, so they live in
 # ~/.config/limes/config.toml — a project does not get to choose them.

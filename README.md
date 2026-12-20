@@ -25,7 +25,8 @@ If you need to contain a hostile process, use a VM, not this.
   compiler versions with zero per-project toolchain setup. The image itself is nearly
   empty — just usr-merge symlinks, mountpoints, and a rescue busybox.
 - **Same-path mounts** (`/path` → `/path`) so absolute paths in `compile_commands.json`,
-  `ccache`, and diagnostics stay valid inside and out.
+  `ccache`, and diagnostics stay valid inside and out. The one exception is opt-in:
+  `[remap]` shows a tree at another path when its real one says too much.
 - **Explicit read-write holes** via repeatable `--ro`/`--rw`. Nesting works in any order:
   `--ro ~/code --rw ~/code/project` makes `~/code` read-only with a writable window.
 - **Ephemeral by construction**: read-only rootfs, a tmpfs `/tmp`, and a tmpfs `$HOME`.
@@ -268,6 +269,41 @@ the container, so a second `lim` in the same workspace cannot apply a different 
 the same way a mismatched mount does. Only the working directory stays exempt (`docker exec`
 carries its own), which is what lets `cd src && lim` land where you are.
 
+**Remap:** some trees live at a path that says more than it should, such as a customer's
+name. Every `pwd`, log line and compiler message inside the sandbox repeats it. `[remap]`
+shows the tree at a different path:
+
+```toml
+[remap]
+"~/code/client/proj" = "/work"
+```
+
+`lim` in `proj` lands in `/work`, and `lim` in `proj/src` lands in `/work/src`. Every mount
+at or below the remapped directory moves with it, so a `hide` or a `--ro` inside the tree
+still nests. When several entries contain the workspace, the deepest host path wins. When
+two name the same directory, the later layer wins.
+
+Know what it costs and what it does not do:
+
+- It breaks the same-path rule for that tree, on purpose. Absolute paths written inside
+  (`compile_commands.json`, ccache, diagnostics) name `/work`, which means nothing on the
+  host.
+- Claude Code keys its per-project state in `~/.claude/projects/` by path, so a session
+  inside the sandbox is a different project from one on the host.
+- **It is cosmetic, not a secret.** The kernel still reports the host path: the root field
+  of `/proc/self/mountinfo` names the source of every bind. It stops the path from turning
+  up by accident, which is the threat model, not a process that goes looking.
+- A mount *above* the tree (`"~/code" = "ro"`) cannot move, because it carries other trees
+  too. The real path stays visible through it, and `lim` warns about it. A `hide` on a
+  directory between the two closes the hole.
+- The destination must be absolute. It may not cover another mount of the sandbox
+  (`/usr`, `$HOME`) or land inside a bind. Inside a tmpfs (`/tmp`, `$HOME`) is fine.
+- Linux only. The macOS backend refuses a remap that applies, because Seatbelt filters
+  paths and cannot move them.
+
+The remap is part of the joining policy, like the mounts it changes. A host path that does
+not exist is skipped, so a synced drop-in can name trees that exist on only some machines.
+
 **Data-root:** the daemon keeps its images and layers in `~/.local/share/limes/docker`.
 It stacks an overlay over that path, so it has to sit on a filesystem the kernel accepts as
 an overlayfs `upperdir` — and an encrypted home (ecryptfs, as offered by several distro
@@ -364,8 +400,9 @@ next to the project:
 "../sibling-checkout"   = "ro"       # relative to THIS FILE, not your cwd
 ```
 
-Same three tables as `config.toml` — `[mounts]`, `[toolchains]` and `[env]`, with the same
-modes and the same `link`/`optional` behaviour. Machine-wide settings (`[forward]`,
+Same four tables as `config.toml` — `[mounts]`, `[toolchains]`, `[env]` and `[remap]`, with
+the same modes and the same `link`/`optional` behaviour. In a project file `"." = "/work"`
+is the usual remap: it moves the directory the file sits in. Machine-wide settings (`[forward]`,
 `data_root`, `host_network`, `gpu`, `hostname_suffix`) are refused here, naming the file: a
 project does not get to decide how your machine runs every sandbox.
 
