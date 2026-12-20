@@ -1,6 +1,6 @@
 # limes
 
-A host-mirroring sandbox for running coding agents (Claude Code, opencode, cursor) and dev
+A host-mirroring sandbox for running coding agents (Claude Code, opencode, cursor, pi) and dev
 commands. `limes` drops you into `zsh` inside a container that **mirrors your host
 userland read-only**, carves out **explicit read-write holes**, and talks only to a
 **dedicated rootless Docker daemon**. The command is `lim`.
@@ -52,10 +52,11 @@ If you need to contain a hostile process, use a VM, not this.
   ask for a *different* policy than the one already running — an extra `--rw`, say — limes
   refuses and prints the difference, rather than handing you a shell whose mounts quietly
   aren't the ones you typed.
-- **Auto-detects agents**: if `claude` / `opencode` / `cursor-agent` are on your host
-  `PATH`, their program files are mounted read-only and their auth/state read-write, so they
-  run already signed in. Opt out with `--no-agents`, or per agent with `--no-claude` /
-  `--no-opencode` / `--no-cursor`.
+- **Auto-detects agents**: if `claude` / `opencode` / `cursor-agent` / `pi` are on your
+  host `PATH`, their program files are mounted read-only and their auth/state read-write, so
+  they run already signed in. Opt out with `--no-agents`, or per agent with `--no-claude` /
+  `--no-opencode` / `--no-cursor` / `--no-pi`. Their state is the host's own, sessions
+  included, so a session started inside resumes outside and the other way round.
 - **Forwards credentials, never keys**: the SSH agent socket, the GPG *extra* (restricted)
   socket, and `~/.gitconfig` — the container can *use* your keys while the agent is
   unlocked but cannot read them out.
@@ -84,7 +85,7 @@ lim run -- make test      # run a command instead of a shell
 lim --ro ~/code --rw ~/code/project    # read-only tree with a writable window
 lim --ro ~/.config --hide ~/.config/gh # ...and a subtractive hole: empty inside
 lim --dry-run             # print the docker commands it would execute, and stop
-lim --no-agents           # don't mount claude/opencode/cursor
+lim --no-agents           # don't mount claude/opencode/cursor/pi
 lim --no-gpg --no-docker  # turn off individual forwards for one run
 
 lim trust add             # approve this project's .limes.local.toml (see below)

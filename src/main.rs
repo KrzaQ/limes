@@ -244,6 +244,9 @@ pub struct RunArgs {
     /// Do not auto-detect and mount host cursor-agent
     #[arg(long)]
     pub no_cursor: bool,
+    /// Do not auto-detect and mount host pi
+    #[arg(long)]
+    pub no_pi: bool,
     /// Ignore ~/.config/limes/config.toml for this run
     #[arg(long)]
     pub no_config: bool,

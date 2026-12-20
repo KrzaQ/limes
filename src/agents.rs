@@ -1,6 +1,6 @@
 //! Auto-detect host coding agents and mount them in.
 //!
-//! Mirroring `/usr` does not pick up `claude`/`opencode` — they live under `$HOME`
+//! Mirroring `/usr` does not pick up `claude`/`opencode`/`pi` — they live under `$HOME`
 //! (`~/.local`, `~/.opencode`). We resolve each on `PATH` and, if present, mount its
 //! program tree read-only and its state/auth dir read-write, so it runs authenticated
 //! inside the sandbox. We never mount `~/.local` wholesale — it may hold other creds.
@@ -64,6 +64,23 @@ const SPECS: &[AgentSpec] = &[
         // there is no node, and dies. Recreated, it resolves into the version tree above.
         links: &[".local/bin/cursor-agent"],
     },
+    // pi is an npm package installed under its own prefix. Its state is all of `~/.pi`,
+    // sessions included, and the whole of it is shared on purpose: a session started inside
+    // the sandbox has to be there to resume outside it, and the other way round. A project
+    // that wants its sandbox to see only its own sessions hides `~/.pi/agent/sessions` in
+    // its `.limes.local.toml`, which beats this tier.
+    AgentSpec {
+        name: "pi",
+        bin: "pi",
+        // Read-only: pi updates through npm into this prefix, which is the host's job.
+        ro: &[".local/share/pi-coding-agent"],
+        rw: &[".pi"],
+        // `.local/bin/pi` → `node_modules/.bin/pi` → `…/dist/bundle/cli.js`, an ES module
+        // that imports its chunks relative to its own path. Mounted (and so flattened) it
+        // lands in `.local/bin` with no chunks beside it. Recreated, node follows the link
+        // into the tree above.
+        links: &[".local/bin/pi"],
+    },
 ];
 
 /// Mounts for every detected, non-opted-out agent, plus their names (for messaging).
@@ -88,6 +105,7 @@ pub fn detect(ctx: &Context, args: &RunArgs) -> Detected {
             "claude" => args.no_claude,
             "opencode" => args.no_opencode,
             "cursor" => args.no_cursor,
+            "pi" => args.no_pi,
             _ => false,
         };
         if opted_out || find_in_path(spec.bin).is_none() {
