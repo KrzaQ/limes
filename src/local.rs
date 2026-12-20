@@ -257,10 +257,23 @@ fn refusal(found: &[Found]) -> Option<String> {
     Some(s)
 }
 
+/// Why a file does not parse, indented under its heading.
+///
+/// The reason itself, not a pointer to some other command that would print it: the refusal
+/// and `lim trust add` both land here, so a pointer from one to the other leads nowhere.
+fn unparsable(e: &anyhow::Error) -> String {
+    let mut s = String::from("      does not parse:\n");
+    for line in format!("{e:#}").lines() {
+        s.push_str(&format!("        {line}\n"));
+    }
+    s
+}
+
 /// What a file would grant, one indented line each.
 fn grants(f: &Found) -> String {
-    let Ok(local) = parse(&f.bytes, &f.path) else {
-        return "      (does not parse — `lim trust add` will report why)\n".into();
+    let local = match parse(&f.bytes, &f.path) {
+        Ok(local) => local,
+        Err(e) => return unparsable(&e),
     };
     let entries = local.entries(f.dir());
     if entries.is_empty() {
@@ -275,8 +288,15 @@ fn grants(f: &Found) -> String {
 /// approval was really about, and comparing them needs no filesystem, so a recorded entry
 /// naming a path since deleted still produces a readable answer instead of an error.
 fn delta(f: &Found, old: &[u8]) -> String {
-    let (Ok(before), Ok(after)) = (parse(old, &f.path), parse(&f.bytes, &f.path)) else {
-        return "      (one of the two versions does not parse; showing nothing)\n".into();
+    // The current version first: its error is the one the reader can act on.
+    let after = match parse(&f.bytes, &f.path) {
+        Ok(after) => after,
+        Err(e) => return unparsable(&e),
+    };
+    let Ok(before) = parse(old, &f.path) else {
+        return "      (the approved version does not parse; showing the file as new)\n"
+            .to_string()
+            + &grants(f);
     };
     let (before, after) = (before.entries(f.dir()), after.entries(f.dir()));
 
@@ -533,6 +553,38 @@ mod tests {
         assert_eq!(dests, vec![Path::new("/outer"), Path::new("/work")]);
         let r = remap::select(&resolved.remaps, &deep.canonicalize().unwrap().join("src"));
         assert_eq!(r.unwrap().dest, PathBuf::from("/work"), "the deeper tree wins");
+    }
+
+    /// A file that does not parse must say why in the refusal itself. The old text sent the
+    /// reader to `lim trust add`, which printed the same line and approved the file anyway.
+    #[test]
+    fn a_refusal_shows_why_a_file_does_not_parse() {
+        let root = tree("unparsable");
+        write(&root, "[mountz]\n");
+        let msg = load(&root.join("store"), &root.join("nonexistent-home"), &root)
+            .map(|_| ())
+            .expect_err("an unapproved file must refuse")
+            .to_string();
+        assert!(msg.contains("does not parse"), "{msg}");
+        assert!(msg.contains("mountz"), "the reason must name the bad key: {msg}");
+    }
+
+    /// The same for an edit: the current version's error, not "one of the two".
+    #[test]
+    fn an_edit_that_breaks_the_file_shows_why() {
+        let root = tree("broken-edit");
+        write(&root, "[mounts]\n\"/tmp\" = \"ro\"\n");
+        let store = root.join("store");
+        let file = root.join(FILE_NAME);
+        trust::add(&store, &file, &std::fs::read(&file).unwrap()).unwrap();
+
+        write(&root, "[mounts]\n\"/tmp\" = \"rx\"\n");
+        let msg = load(&store, &root.join("nonexistent-home"), &root)
+            .map(|_| ())
+            .expect_err("an edited file must refuse")
+            .to_string();
+        assert!(msg.contains("does not parse"), "{msg}");
+        assert!(msg.contains("rx") || msg.contains("variant"), "{msg}");
     }
 
     /// Deeper file last means deeper file wins, once `run::dedupe` collapses the pair.
